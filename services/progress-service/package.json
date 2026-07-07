@@ -1,0 +1,17 @@
+{
+  "name": "progress-service",
+  "version": "1.0.0",
+  "description": "Eduflow progress-service",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "dotenv": "^16.4.5",
+    "mongoose": "^8.4.1",
+    "axios": "^1.7.2",
+    "mqtt": "^5.7.0"
+  }
+}

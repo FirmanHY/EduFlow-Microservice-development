@@ -1,0 +1,349 @@
+version: "3.9"
+
+networks:
+  eduflow-net:
+    driver: bridge
+
+volumes:
+  pgdata:
+  mongodata:
+  prometheus-data:
+  grafana-data:
+  mosquitto-data:
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - eduflow-net
+    # ports:
+    #   - "5432:5432"  # uncomment for local debugging
+
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - eduflow-net
+    # ports:
+    #   - "27017:27017"  # uncomment for local debugging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - eduflow-net
+    # ports:
+    #   - "6379:6379"  # uncomment for local debugging
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    restart: unless-stopped
+    volumes:
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto-data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -t '$$SYS/#' -C 1 -W 3 -i healthcheck || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - eduflow-net
+    # ports:
+    #   - "1883:1883"  # uncomment for local debugging
+
+  traefik:
+    image: traefik:v3.7
+    restart: unless-stopped
+    command:
+      - --api.insecure=true
+      - --providers.docker=true
+      - --providers.docker.exposedByDefault=false
+      - --entrypoints.web.address=:80
+    ports:
+      - "80:80"
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - eduflow-net
+
+  auth-service:
+    build:
+      context: ./services/auth-service
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3001/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    environment:
+      - PORT=3001
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - JWT_SECRET=${JWT_SECRET}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - eduflow-net
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.auth-service.rule=PathPrefix(`/api/auth`)
+      - traefik.http.routers.auth-service.entrypoints=web
+      - traefik.http.middlewares.auth-service-stripprefix.stripprefix.prefixes=/api/auth
+      - traefik.http.routers.auth-service.middlewares=auth-service-stripprefix
+      - traefik.http.services.auth-service.loadbalancer.server.port=3001
+      - traefik.http.middlewares.jwt-auth.forwardauth.address=http://auth-service:3001/verify
+      - traefik.http.middlewares.jwt-auth.forwardauth.authResponseHeaders=X-User-Id,X-User-Email
+
+  user-service:
+    build:
+      context: ./services/user-service
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3002/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    environment:
+      - PORT=3002
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - eduflow-net
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.user-service.rule=PathPrefix(`/api/users`)
+      - traefik.http.routers.user-service.entrypoints=web
+      - traefik.http.middlewares.user-service-stripprefix.stripprefix.prefixes=/api/users
+      - traefik.http.routers.user-service.middlewares=jwt-auth,user-service-stripprefix
+      - traefik.http.services.user-service.loadbalancer.server.port=3002
+
+  course-service:
+    build:
+      context: ./services/course-service
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3003/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    environment:
+      - PORT=3003
+      - MONGO_URI=${MONGO_URI}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - eduflow-net
+    labels:
+      - traefik.enable=true
+      - traefik.http.middlewares.course-service-stripprefix.stripprefix.prefixes=/api/courses
+      - traefik.http.services.course-service.loadbalancer.server.port=3003
+      # public read-only router: GET requests, no auth (course catalog)
+      - traefik.http.routers.course-service-public.rule=PathPrefix(`/api/courses`) && Method(`GET`)
+      - traefik.http.routers.course-service-public.entrypoints=web
+      - traefik.http.routers.course-service-public.middlewares=course-service-stripprefix
+      - traefik.http.routers.course-service-public.service=course-service
+      # protected write router: POST/PUT/DELETE require jwt-auth
+      - traefik.http.routers.course-service-protected.rule=PathPrefix(`/api/courses`) && (Method(`POST`) || Method(`PUT`) || Method(`DELETE`))
+      - traefik.http.routers.course-service-protected.entrypoints=web
+      - traefik.http.routers.course-service-protected.middlewares=jwt-auth,course-service-stripprefix
+      - traefik.http.routers.course-service-protected.service=course-service
+
+  enrollment-service:
+    build:
+      context: ./services/enrollment-service
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3004/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    environment:
+      - PORT=3004
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+      - COURSE_SERVICE_URL=http://course-service:3003
+      - USER_SERVICE_URL=http://user-service:3002
+      - MQTT_URL=mqtt://mosquitto:1883
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    networks:
+      - eduflow-net
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.enrollment-service.rule=PathPrefix(`/api/enrollments`)
+      - traefik.http.routers.enrollment-service.entrypoints=web
+      - traefik.http.middlewares.enrollment-service-stripprefix.stripprefix.prefixes=/api/enrollments
+      - traefik.http.routers.enrollment-service.middlewares=jwt-auth,enrollment-service-stripprefix
+      - traefik.http.services.enrollment-service.loadbalancer.server.port=3004
+
+  progress-service:
+    build:
+      context: ./services/progress-service
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3005/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    environment:
+      - PORT=3005
+      - MONGO_URI=${MONGO_URI}
+      - ENROLLMENT_SERVICE_URL=http://enrollment-service:3004
+      - COURSE_SERVICE_URL=http://course-service:3003
+      - MQTT_URL=mqtt://mosquitto:1883
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    networks:
+      - eduflow-net
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.progress-service.rule=PathPrefix(`/api/progress`)
+      - traefik.http.routers.progress-service.entrypoints=web
+      - traefik.http.middlewares.progress-service-stripprefix.stripprefix.prefixes=/api/progress
+      - traefik.http.routers.progress-service.middlewares=jwt-auth,progress-service-stripprefix
+      - traefik.http.services.progress-service.loadbalancer.server.port=3005
+
+  notification-service:
+    build:
+      context: ./services/notification-service
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3006/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    environment:
+      - PORT=3006
+      - MQTT_URL=mqtt://mosquitto:1883
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - COURSE_SERVICE_URL=http://course-service:3003
+    depends_on:
+      redis:
+        condition: service_healthy
+      mosquitto:
+        condition: service_healthy
+    networks:
+      - eduflow-net
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.notification-service.rule=PathPrefix(`/api/notifications`)
+      - traefik.http.routers.notification-service.entrypoints=web
+      - traefik.http.middlewares.notification-service-stripprefix.stripprefix.prefixes=/api/notifications
+      - traefik.http.routers.notification-service.middlewares=jwt-auth,notification-service-stripprefix
+      - traefik.http.services.notification-service.loadbalancer.server.port=3006
+
+  node-exporter:
+    image: prom/node-exporter:latest
+    restart: unless-stopped
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host/root
+      - --collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro
+    networks:
+      - eduflow-net
+    # ports:
+    #   - "9100:9100"  # uncomment for local debugging
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:latest
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    networks:
+      - eduflow-net
+    # ports:
+    #   - "8080:8080"  # uncomment for local debugging
+
+  prometheus:
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    depends_on:
+      - node-exporter
+      - cadvisor
+    networks:
+      - eduflow-net
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:latest
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+    networks:
+      - eduflow-net
+    ports:
+      - "3100:3000"
